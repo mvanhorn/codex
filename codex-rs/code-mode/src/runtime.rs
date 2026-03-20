@@ -37,7 +37,7 @@ pub struct WaitRequest {
     pub terminate: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub enum RuntimeResponse {
     Yielded {
         cell_id: String,
@@ -101,8 +101,9 @@ pub(crate) enum RuntimeEvent {
 pub(crate) fn spawn_runtime(
     request: ExecuteRequest,
     event_tx: mpsc::UnboundedSender<RuntimeEvent>,
-) -> std_mpsc::Sender<RuntimeCommand> {
+) -> Result<(std_mpsc::Sender<RuntimeCommand>, v8::IsolateHandle), String> {
     let (command_tx, command_rx) = std_mpsc::channel();
+    let (isolate_handle_tx, isolate_handle_rx) = std_mpsc::sync_channel(1);
     let enabled_tools = request
         .enabled_tools
         .iter()
@@ -116,8 +117,9 @@ pub(crate) fn spawn_runtime(
     };
 
     thread::spawn(move || {
+        let runtime_event_tx = event_tx.clone();
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            run_runtime(config, event_tx.clone(), command_rx)
+            run_runtime(config, runtime_event_tx, command_rx, isolate_handle_tx)
         }));
         if let Err(panic_payload) = result {
             let error_text = if let Some(message) = panic_payload.downcast_ref::<String>() {
@@ -134,7 +136,10 @@ pub(crate) fn spawn_runtime(
         }
     });
 
-    command_tx
+    let isolate_handle = isolate_handle_rx
+        .recv()
+        .map_err(|_| "failed to initialize code mode runtime".to_string())?;
+    Ok((command_tx, isolate_handle))
 }
 
 #[derive(Clone)]
@@ -179,10 +184,15 @@ fn run_runtime(
     config: RuntimeConfig,
     event_tx: mpsc::UnboundedSender<RuntimeEvent>,
     command_rx: std_mpsc::Receiver<RuntimeCommand>,
+    isolate_handle_tx: std_mpsc::SyncSender<v8::IsolateHandle>,
 ) {
     initialize_v8();
 
     let isolate = &mut v8::Isolate::new(v8::CreateParams::default());
+    let isolate_handle = isolate.thread_safe_handle();
+    if isolate_handle_tx.send(isolate_handle).is_err() {
+        return;
+    }
     isolate.set_host_import_module_dynamically_callback(dynamic_import_callback);
 
     v8::scope!(let scope, isolate);
@@ -489,11 +499,18 @@ fn evaluate_main_module(
                 .map(|exception| value_to_error_text(&mut tc, exception))
                 .unwrap_or_else(|| "unknown code mode exception".to_string())
         })?;
-    let result = module.evaluate(&tc).ok_or_else(|| {
-        tc.exception()
-            .map(|exception| value_to_error_text(&mut tc, exception))
-            .unwrap_or_else(|| "unknown code mode exception".to_string())
-    })?;
+    let result = match module.evaluate(&tc) {
+        Some(result) => result,
+        None => {
+            if let Some(exception) = tc.exception() {
+                if is_exit_exception(&mut tc, exception) {
+                    return Ok(None);
+                }
+                return Err(value_to_error_text(&mut tc, exception));
+            }
+            return Err("unknown code mode exception".to_string());
+        }
+    };
     tc.perform_microtask_checkpoint();
 
     if result.is_promise() {
@@ -503,6 +520,18 @@ fn evaluate_main_module(
     }
 
     Ok(None)
+}
+
+fn is_exit_exception(
+    scope: &mut v8::PinScope<'_, '_>,
+    exception: v8::Local<'_, v8::Value>,
+) -> bool {
+    scope
+        .get_slot::<RuntimeState>()
+        .map(|state| state.exit_requested)
+        .unwrap_or(false)
+        && exception.is_string()
+        && exception.to_rust_string_lossy(scope) == EXIT_SENTINEL
 }
 
 fn resolve_tool_response(
@@ -566,19 +595,11 @@ fn completion_state(
             error_text: None,
         },
         v8::PromiseState::Rejected => {
-            let error_text = if scope
-                .get_slot::<RuntimeState>()
-                .map(|state| state.exit_requested)
-                .unwrap_or(false)
-            {
-                let result = promise.result(scope);
-                if result.is_string() && result.to_rust_string_lossy(scope) == EXIT_SENTINEL {
-                    None
-                } else {
-                    Some(value_to_error_text(scope, result))
-                }
+            let result = promise.result(scope);
+            let error_text = if is_exit_exception(scope, result) {
+                None
             } else {
-                Some(value_to_error_text(scope, promise.result(scope)))
+                Some(value_to_error_text(scope, result))
             };
             CompletionState::Completed {
                 stored_values,
@@ -1196,5 +1217,65 @@ fn value_to_error_text(
 fn throw_type_error(scope: &mut v8::PinScope<'_, '_>, message: &str) {
     if let Some(message) = v8::String::new(scope, message) {
         scope.throw_exception(message.into());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::time::Duration;
+
+    use pretty_assertions::assert_eq;
+    use tokio::sync::mpsc;
+
+    use super::ExecuteRequest;
+    use super::RuntimeEvent;
+    use super::spawn_runtime;
+
+    fn execute_request(source: &str) -> ExecuteRequest {
+        ExecuteRequest {
+            tool_call_id: "call_1".to_string(),
+            enabled_tools: Vec::new(),
+            source: source.to_string(),
+            stored_values: HashMap::new(),
+            yield_time_ms: Some(1),
+            max_output_tokens: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn terminate_execution_stops_cpu_bound_module() {
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let (_runtime_tx, runtime_terminate_handle) =
+            spawn_runtime(execute_request("while (true) {}"), event_tx).unwrap();
+
+        let started_event = tokio::time::timeout(Duration::from_secs(1), event_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(started_event, RuntimeEvent::Started));
+
+        assert!(runtime_terminate_handle.terminate_execution());
+
+        let result_event = tokio::time::timeout(Duration::from_secs(1), event_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let RuntimeEvent::Result {
+            stored_values,
+            error_text,
+        } = result_event
+        else {
+            panic!("expected runtime result after termination");
+        };
+        assert_eq!(stored_values, HashMap::new());
+        assert!(error_text.is_some());
+
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), event_rx.recv())
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 }
