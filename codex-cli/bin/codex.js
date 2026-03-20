@@ -7,6 +7,10 @@ import { createRequire } from "node:module";
 import path from "path";
 import { fileURLToPath } from "url";
 
+// Set the process title so that OS-level tools (ps, top, tmux) display
+// "codex" instead of the default "node".
+process.title = "codex";
+
 // __dirname equivalent in ESM
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
