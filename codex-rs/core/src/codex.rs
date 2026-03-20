@@ -1988,9 +1988,26 @@ impl Session {
 
         // record_initial_history can emit events. We record only after the SessionConfiguredEvent is emitted.
         sess.record_initial_history(initial_history).await;
+
+        // Fire SessionStart hooks eagerly so they run at session creation
+        // time rather than being deferred to the first user prompt. This
+        // ensures SessionStart and UserPromptSubmit are temporally separated
+        // (fixes #15266). The hook outcome is stored on SessionState and
+        // consumed by the first turn.
         {
-            let mut state = sess.state.lock().await;
-            state.set_pending_session_start_source(Some(session_start_source));
+            let permission_mode = match session_configuration.approval_policy.value() {
+                codex_protocol::protocol::AskForApproval::Never => "bypassPermissions",
+                _ => "default",
+            }
+            .to_string();
+            crate::hook_runtime::run_session_start_hooks_eager(
+                &sess,
+                session_start_source,
+                session_configuration.cwd.clone(),
+                session_configuration.collaboration_mode.model().to_string(),
+                permission_mode,
+            )
+            .await;
         }
 
         memories::start_memories_startup_task(
@@ -4027,6 +4044,21 @@ impl Session {
     ) -> Option<codex_hooks::SessionStartSource> {
         let mut state = self.state.lock().await;
         state.take_pending_session_start_source()
+    }
+
+    pub(crate) async fn set_pending_session_start_hook_outcome(
+        &self,
+        outcome: crate::state::EagerSessionStartHookOutcome,
+    ) {
+        let mut state = self.state.lock().await;
+        state.pending_session_start_hook_outcome = Some(outcome);
+    }
+
+    pub(crate) async fn take_pending_session_start_hook_outcome(
+        &self,
+    ) -> Option<crate::state::EagerSessionStartHookOutcome> {
+        let mut state = self.state.lock().await;
+        state.pending_session_start_hook_outcome.take()
     }
 
     async fn refresh_mcp_servers_inner(

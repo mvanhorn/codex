@@ -1,4 +1,5 @@
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use codex_hooks::SessionStartOutcome;
@@ -9,6 +10,7 @@ use codex_protocol::models::DeveloperInstructions;
 use codex_protocol::models::ResponseInputItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::AskForApproval;
+use codex_protocol::protocol::Event;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::HookCompletedEvent;
 use codex_protocol::protocol::HookRunSummary;
@@ -16,7 +18,9 @@ use codex_protocol::user_input::UserInput;
 
 use crate::codex::Session;
 use crate::codex::TurnContext;
+use crate::codex::INITIAL_SUBMIT_ID;
 use crate::event_mapping::parse_turn_item;
+use crate::state::EagerSessionStartHookOutcome;
 
 pub(crate) struct HookRuntimeOutcome {
     pub should_stop: bool,
@@ -80,10 +84,91 @@ impl From<UserPromptSubmitOutcome> for ContextInjectingHookOutcome {
     }
 }
 
+/// Fire `SessionStart` hooks eagerly at session creation time, before any
+/// user turn. Hook started/completed events are emitted with the
+/// `INITIAL_SUBMIT_ID` (no turn exists yet). The outcome (should_stop,
+/// additional_contexts) is stored on `SessionState` so the first turn can
+/// apply it.
+pub(crate) async fn run_session_start_hooks_eager(
+    sess: &Arc<Session>,
+    session_start_source: codex_hooks::SessionStartSource,
+    cwd: PathBuf,
+    model: String,
+    permission_mode: String,
+) {
+    let request = codex_hooks::SessionStartRequest {
+        session_id: sess.conversation_id,
+        cwd,
+        transcript_path: sess.hook_transcript_path().await,
+        model,
+        permission_mode,
+        source: session_start_source,
+    };
+
+    let preview_runs = sess.hooks().preview_session_start(&request);
+    if preview_runs.is_empty() {
+        return;
+    }
+
+    // Emit hook-started events using the session-init event ID (no turn yet).
+    for run in &preview_runs {
+        sess.send_event_raw(Event {
+            id: INITIAL_SUBMIT_ID.to_owned(),
+            msg: EventMsg::HookStarted(crate::protocol::HookStartedEvent {
+                turn_id: None,
+                run: run.clone(),
+            }),
+        })
+        .await;
+    }
+
+    let outcome: ContextInjectingHookOutcome = sess
+        .hooks()
+        .run_session_start(request, None)
+        .await
+        .into();
+
+    // Emit hook-completed events.
+    for completed in outcome.hook_events {
+        sess.send_event_raw(Event {
+            id: INITIAL_SUBMIT_ID.to_owned(),
+            msg: EventMsg::HookCompleted(completed),
+        })
+        .await;
+    }
+
+    // Store the outcome so the first turn can apply additional_contexts
+    // and honour should_stop.
+    let eager_outcome = EagerSessionStartHookOutcome {
+        should_stop: outcome.outcome.should_stop,
+        additional_contexts: outcome.outcome.additional_contexts,
+    };
+    sess.set_pending_session_start_hook_outcome(eager_outcome).await;
+}
+
+/// Consume the result of eagerly-fired `SessionStart` hooks. If the hooks
+/// were already run at session init, this applies the stored outcome
+/// (additional contexts injected into the conversation, should_stop
+/// honoured). Falls back to the old deferred path if no eager outcome
+/// exists (e.g. when hooks were not configured at init time).
 pub(crate) async fn run_pending_session_start_hooks(
     sess: &Arc<Session>,
     turn_context: &Arc<TurnContext>,
 ) -> bool {
+    // First, check for an eagerly-fired outcome stored at session init.
+    let eager_outcome = sess.take_pending_session_start_hook_outcome().await;
+    if let Some(outcome) = eager_outcome {
+        // Apply additional contexts from the eager hook execution.
+        record_additional_contexts(
+            sess,
+            turn_context,
+            outcome.additional_contexts,
+        )
+        .await;
+        return outcome.should_stop;
+    }
+
+    // Fallback: deferred execution (no eager hooks were run).
     let Some(session_start_source) = sess.take_pending_session_start_source().await else {
         return false;
     };

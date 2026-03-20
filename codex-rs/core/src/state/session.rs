@@ -16,6 +16,14 @@ use crate::session_startup_prewarm::SessionStartupPrewarmHandle;
 use crate::truncate::TruncationPolicy;
 use codex_protocol::protocol::TurnContextItem;
 
+/// Outcome of a `SessionStart` hook that was eagerly executed during session
+/// initialization (before the first turn). The first turn drains this to
+/// apply `additional_contexts` and honour `should_stop`.
+pub(crate) struct EagerSessionStartHookOutcome {
+    pub(crate) should_stop: bool,
+    pub(crate) additional_contexts: Vec<String>,
+}
+
 /// Persistent, session-scoped state previously stored directly on `Session`.
 pub(crate) struct SessionState {
     pub(crate) session_configuration: SessionConfiguration,
@@ -32,6 +40,9 @@ pub(crate) struct SessionState {
     pub(crate) startup_prewarm: Option<SessionStartupPrewarmHandle>,
     pub(crate) active_connector_selection: HashSet<String>,
     pub(crate) pending_session_start_source: Option<codex_hooks::SessionStartSource>,
+    /// Stores the outcome of eagerly-fired `SessionStart` hooks so the first
+    /// turn can apply additional contexts and honour `should_stop`.
+    pub(crate) pending_session_start_hook_outcome: Option<EagerSessionStartHookOutcome>,
     granted_permissions: Option<PermissionProfile>,
 }
 
@@ -50,6 +61,7 @@ impl SessionState {
             startup_prewarm: None,
             active_connector_selection: HashSet::new(),
             pending_session_start_source: None,
+            pending_session_start_hook_outcome: None,
             granted_permissions: None,
         }
     }
